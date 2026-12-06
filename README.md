@@ -26,7 +26,6 @@ The release binary is under 500 KB and sits in the tray, so the bar opens instan
 | Up / Down (Left / Right on tiles) | move selection |
 | Enter or click | launch and close |
 | Esc or click elsewhere | close |
-| Ctrl+Backspace | delete previous word |
 
 Settings are opened from the tray icon (right click).
 
