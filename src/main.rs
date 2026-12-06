@@ -12,7 +12,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -394,8 +394,9 @@ fn steam_root() -> Option<PathBuf> {
     d.exists().then_some(d)
 }
 
-fn scan_steam(out: &mut Vec<Entry>) {
-    let Some(root) = steam_root() else { return };
+// returns false when Steam isn't installed
+fn scan_steam(out: &mut Vec<Entry>) -> bool {
+    let Some(root) = steam_root() else { return false };
     let mut libs = vec![root.clone()];
     if let Ok(t) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
         for line in t.lines() {
@@ -448,6 +449,7 @@ fn scan_steam(out: &mut Vec<Entry>) {
             }
         }
     }
+    true
 }
 
 // largest .exe directly inside a game folder (usually the game itself)
@@ -526,6 +528,77 @@ fn scan_epic(out: &mut Vec<Entry>) {
     }
 }
 
+// id of a `URL=steam://rungameid/<id>` shortcut (.url file)
+fn steam_url_id(path: &str) -> Option<String> {
+    if !path.to_lowercase().ends_with(".url") {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("URL=steam://rungameid/") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+// folders that never hold standalone apps/games worth indexing
+fn skip_folder(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with('$')
+        || n.starts_with('.')
+        || n.starts_with("program files")
+        || [
+            "windows", "windows.old", "programdata", "users", "appdata", "system volume information", "recovery",
+            "msocache", "perflogs", "intel", "amd", "drivers", "temp", "tmp", "node_modules", "target", "steamapps",
+            "steam", "epic games", "windowsapps", "config.msi", "onedrivetemp",
+        ]
+        .contains(&n.as_str())
+}
+
+// standalone apps/games without a shortcut: a folder (up to 3 levels below a
+// fixed drive root) that directly contains a main .exe
+fn scan_exes(dir: &Path, out: &mut Vec<Entry>, depth: u32) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(fname) = p.file_name().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        if skip_folder(&fname) {
+            continue;
+        }
+        if let Some(exe) = main_exe(&p) {
+            let name = fname.trim().to_string();
+            out.push(Entry {
+                lower: name.to_lowercase(),
+                name,
+                target: exe,
+                uwp: false,
+                uri: false,
+                icon: String::new(),
+            });
+        } else if depth < 3 {
+            scan_exes(&p, out, depth + 1);
+        }
+    }
+}
+
+fn scan_fixed_drives(out: &mut Vec<Entry>) {
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + i as u8) as char);
+        let w = wide(&root);
+        if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 3 {
+            scan_exes(Path::new(&root), out, 1);
+        }
+    }
+}
+
 fn merge_dedup(list: Vec<Entry>) -> Vec<Entry> {
     let mut seen = std::collections::HashSet::new();
     list.into_iter().filter(|e| seen.insert(e.lower.clone())).collect()
@@ -550,8 +623,20 @@ fn refresh_index(index: Arc<Mutex<Vec<Entry>>>) {
             scan_dir(&Path::new(&d).join("Desktop"), &mut all, 4);
         }
         // installed games, even without a shortcut
-        scan_steam(&mut all);
-        scan_epic(&mut all);
+        let mut games = vec![];
+        let steam_found = scan_steam(&mut games);
+        scan_epic(&mut games);
+        if steam_found {
+            // drop leftover Steam shortcuts of games that are no longer installed
+            let installed: std::collections::HashSet<String> = games.iter().map(|g| g.target.clone()).collect();
+            all.retain(|e| match steam_url_id(&e.target) {
+                Some(id) => installed.contains(&format!("steam://rungameid/{id}")),
+                None => true,
+            });
+        }
+        all.extend(games);
+        // standalone .exe apps/games found on fixed drives (lowest priority)
+        scan_fixed_drives(&mut all);
         *index.lock().unwrap() = merge_dedup(all.clone());
         all.extend(scan_uwp());
         *index.lock().unwrap() = merge_dedup(all);
@@ -804,7 +889,14 @@ unsafe fn launch(i: usize) {
             ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
         } else {
             let p = wide(&e.target);
-            ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL);
+            // games expect their own folder as the working directory
+            let dir = if e.target.to_lowercase().ends_with(".exe") {
+                Path::new(&e.target).parent().map(|d| wide(&d.to_string_lossy()))
+            } else {
+                None
+            };
+            let dir_ptr = dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
+            ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, dir_ptr, SW_SHOWNORMAL);
         }
     }
 }
