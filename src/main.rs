@@ -125,7 +125,7 @@ fn ui<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
 // ---------- config ----------
 fn config_path() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("finder").join("config.txt")
+    PathBuf::from(base).join("blinkbar").join("config.txt")
 }
 
 fn load_config() -> (u32, u32, bool) {
@@ -162,7 +162,7 @@ const MAX_FREQUENT: usize = 5;
 
 fn usage_path() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("finder").join("usage.txt")
+    PathBuf::from(base).join("blinkbar").join("usage.txt")
 }
 
 fn load_usage() -> HashMap<String, u32> {
@@ -238,25 +238,61 @@ fn hotkey_text(mods: u32, vk: u32) -> String {
 }
 
 // ---------- startup (registry via reg.exe) ----------
-fn startup_enabled() -> bool {
+const STARTUP_VALUE: &str = "BlinkBar";
+const LEGACY_STARTUP_VALUE: &str = "Finder"; // name used before the app was renamed
+
+fn reg_value_exists(name: &str) -> bool {
     std::process::Command::new("reg")
-        .args(["query", RUN_KEY, "/v", "Finder"])
+        .args(["query", RUN_KEY, "/v", name])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
+fn reg_value_delete(name: &str) {
+    let _ = std::process::Command::new("reg")
+        .args(["delete", RUN_KEY, "/v", name, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+fn startup_enabled() -> bool {
+    reg_value_exists(STARTUP_VALUE) || reg_value_exists(LEGACY_STARTUP_VALUE)
+}
+
 fn set_startup(on: bool) {
-    let mut cmd = std::process::Command::new("reg");
+    // always drop the old entry; it points to the old executable name
+    if reg_value_exists(LEGACY_STARTUP_VALUE) {
+        reg_value_delete(LEGACY_STARTUP_VALUE);
+    }
     if on {
         let exe = std::env::current_exe().unwrap_or_default();
         let val = format!("\"{}\"", exe.display());
-        cmd.args(["add", RUN_KEY, "/v", "Finder", "/t", "REG_SZ", "/d", &val, "/f"]);
+        let _ = std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", STARTUP_VALUE, "/t", "REG_SZ", "/d", &val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     } else {
-        cmd.args(["delete", RUN_KEY, "/v", "Finder", "/f"]);
+        reg_value_delete(STARTUP_VALUE);
     }
-    let _ = cmd.creation_flags(CREATE_NO_WINDOW).output();
+}
+
+// move settings/history from the old %APPDATA%\finder folder
+fn migrate_legacy_data() {
+    if let Ok(base) = std::env::var("APPDATA") {
+        let (old, new) = (PathBuf::from(&base).join("finder"), PathBuf::from(&base).join("blinkbar"));
+        if old.exists() {
+            let _ = std::fs::create_dir_all(&new);
+            for f in ["config.txt", "usage.txt"] {
+                let (from, to) = (old.join(f), new.join(f));
+                if from.exists() && !to.exists() && std::fs::copy(&from, &to).is_ok() {
+                    let _ = std::fs::remove_file(&from);
+                }
+            }
+            let _ = std::fs::remove_dir(&old); // only succeeds when empty
+        }
+    }
 }
 
 // ---------- app index ----------
@@ -1262,7 +1298,7 @@ unsafe fn tray_icon(add: bool) {
             hIcon: app_icon(true),
             ..Default::default()
         };
-        for (i, c) in "Finder".encode_utf16().enumerate() {
+        for (i, c) in "BlinkBar".encode_utf16().enumerate() {
             nid.szTip[i] = c;
         }
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &nid);
@@ -1390,11 +1426,12 @@ unsafe fn child(
 
 fn main() {
     unsafe {
-        let _mutex = CreateMutexW(None::<*const SECURITY_ATTRIBUTES>, true, w!("Local\\FinderLauncherSingleInstance"));
+        let _mutex = CreateMutexW(None::<*const SECURITY_ATTRIBUTES>, true, w!("Local\\BlinkBarSingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
 
+        migrate_legacy_data();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let dpi = GetDpiForSystem();
@@ -1448,11 +1485,11 @@ fn main() {
             };
             RegisterClassW(&wc);
         };
-        reg(w!("FinderMain"), Some(main_proc), HBRUSH::default());
-        reg(w!("FinderSearch"), Some(search_proc), HBRUSH::default());
-        reg(w!("FinderTiles"), Some(tiles_proc), HBRUSH::default());
+        reg(w!("BlinkBarMain"), Some(main_proc), HBRUSH::default());
+        reg(w!("BlinkBarSearch"), Some(search_proc), HBRUSH::default());
+        reg(w!("BlinkBarTiles"), Some(tiles_proc), HBRUSH::default());
         reg(
-            w!("FinderSettings"),
+            w!("BlinkBarSettings"),
             Some(settings_proc),
             HBRUSH((COLOR_BTNFACE.0 as isize + 1) as *mut c_void),
         );
@@ -1460,8 +1497,8 @@ fn main() {
         // main hidden window
         let main_wnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("FinderMain"),
-            w!("Finder"),
+            w!("BlinkBarMain"),
+            w!("BlinkBar"),
             WS_POPUP,
             0,
             0,
@@ -1478,8 +1515,8 @@ fn main() {
         // search window
         let search_wnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("FinderSearch"),
-            w!("Finder Search"),
+            w!("BlinkBarSearch"),
+            w!("BlinkBar Search"),
             WS_POPUP,
             0,
             0,
@@ -1513,8 +1550,8 @@ fn main() {
         let _ = SetWindowSubclass(edit, Some(edit_subclass), 1, 0);
         let tiles_wnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("FinderTiles"),
-            w!("Finder Tiles"),
+            w!("BlinkBarTiles"),
+            w!("BlinkBar Tiles"),
             WS_POPUP,
             0,
             0,
@@ -1537,8 +1574,8 @@ fn main() {
         let (sw, sh) = (sc(440, scale), sc(268, scale));
         let settings = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("FinderSettings"),
-            w!("Finder - Settings"),
+            w!("BlinkBarSettings"),
+            w!("BlinkBar - Settings"),
             WS_CAPTION | WS_SYSMENU,
             0,
             0,

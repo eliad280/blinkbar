@@ -1,10 +1,10 @@
-# Finder
+# BlinkBar
 
 A tiny, fast application launcher for Windows, in the spirit of macOS Spotlight.
 Press a global shortcut, type a few letters, press Enter - the app starts and the bar disappears.
 
 Written in Rust directly on top of the Win32 API (no GUI framework, no runtime).
-The release binary is about 300 KB and sits in the tray, so the bar opens instantly.
+The release binary is under 500 KB and sits in the tray, so the bar opens instantly.
 
 ## Features
 
@@ -38,14 +38,14 @@ Requires Windows, [Rust](https://rustup.rs) and the MSVC C++ build tools.
 cargo build --release
 ```
 
-The executable is `target\release\finder.exe`.
+The executable is `target\release\blinkbar.exe`.
 
 ## Data
 
-Everything stays on your machine, under `%APPDATA%\finder`:
+Everything stays on your machine, under `%APPDATA%\blinkbar`:
 
 - `config.txt` - shortcut and monitor option
-- `usage.txt` - how many times you launched each app through Finder
+- `usage.txt` - how many times you launched each app through BlinkBar
 
 ## License
 

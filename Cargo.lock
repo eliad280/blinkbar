@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "blinkbar"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "windows",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,14 +51,6 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
-
-[[package]]
-name = "finder"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "windows",
-]
 
 [[package]]
 name = "hashbrown"
