@@ -604,6 +604,15 @@ fn merge_dedup(list: Vec<Entry>) -> Vec<Entry> {
     list.into_iter().filter(|e| seen.insert(e.lower.clone())).collect()
 }
 
+fn known_desktop() -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.map(PathBuf::from)
+    }
+}
+
 fn refresh_index(index: Arc<Mutex<Vec<Entry>>>) {
     std::thread::spawn(move || {
         let mut all = vec![];
@@ -614,9 +623,20 @@ fn refresh_index(index: Arc<Mutex<Vec<Entry>>>) {
             scan_dir(&Path::new(&ad).join(r"Microsoft\Windows\Start Menu\Programs"), &mut all, 0);
         }
         // Desktop shortcuts (Steam / Epic shortcuts are usually .url files)
+        // the real Desktop (can be redirected, e.g. to another drive) plus the default locations
+        let mut desktops: Vec<PathBuf> = vec![];
+        if let Some(d) = known_desktop() {
+            desktops.push(d);
+        }
         for var in ["USERPROFILE", "OneDrive"] {
             if let Ok(d) = std::env::var(var) {
-                scan_dir(&Path::new(&d).join("Desktop"), &mut all, 4);
+                desktops.push(Path::new(&d).join("Desktop"));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for d in desktops {
+            if seen.insert(d.to_string_lossy().to_lowercase()) {
+                scan_dir(&d, &mut all, 4);
             }
         }
         if let Ok(d) = std::env::var("PUBLIC") {
