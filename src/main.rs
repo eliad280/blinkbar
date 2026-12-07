@@ -1788,7 +1788,7 @@ unsafe fn tray_icon(add: bool) {
             hIcon: app_icon(true),
             ..Default::default()
         };
-        for (i, c) in "BlinkBar".encode_utf16().enumerate() {
+        for (i, c) in concat!("BlinkBar v", env!("CARGO_PKG_VERSION")).encode_utf16().enumerate() {
             nid.szTip[i] = c;
         }
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &nid);
@@ -2082,10 +2082,11 @@ fn main() {
 
         // settings window
         let (sw, sh) = (sc(440, scale), sc(268, scale));
+        let settings_title = wide(concat!("BlinkBar v", env!("CARGO_PKG_VERSION"), " - Settings"));
         let settings = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("BlinkBarSettings"),
-            w!("BlinkBar - Settings"),
+            PCWSTR(settings_title.as_ptr()),
             WS_CAPTION | WS_SYSMENU,
             0,
             0,
@@ -2121,6 +2122,10 @@ fn main() {
         });
 
         tray_icon(true);
+        // the exe name carries the version, so keep "start with Windows" pointing at the running file
+        if startup_enabled() {
+            set_startup(true);
+        }
         refresh_index(index);
 
         if RegisterHotKey(Some(main_wnd), HOTKEY_ID, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT), vk).is_err() {
