@@ -14,7 +14,12 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::core::{Interface, PWSTR};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::Common;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -94,6 +99,7 @@ struct Ui {
     cursor_chk: HWND,
     follow_cursor: bool,
     tiles: HWND,
+    toast: HWND, // small "copied" popup
     suggest: bool, // true while showing "most used" tiles instead of search results
     font_small: HFONT,
     status: HWND,
@@ -104,6 +110,7 @@ struct Ui {
     scale: f32,
     index: Arc<Mutex<Vec<Entry>>>,
     results: Vec<Entry>,
+    paths: Vec<String>, // path shown under each result's name (parallel to `results`)
     icons: Vec<HICON>,
     icon_cache: HashMap<String, HICON>,
     usage: HashMap<String, u32>,
@@ -660,11 +667,15 @@ fn refresh_index(index: Arc<Mutex<Vec<Entry>>>) {
         *index.lock().unwrap() = merge_dedup(all.clone());
         all.extend(scan_uwp());
         *index.lock().unwrap() = merge_dedup(all);
+        *FOLDERS.lock().unwrap() = scan_folders();
     });
 }
 
 fn score(e: &Entry, q: &str) -> Option<i32> {
-    let n = &e.lower;
+    score_str(&e.lower, q)
+}
+
+fn score_str(n: &str, q: &str) -> Option<i32> {
     if n == q {
         return Some(1000);
     }
@@ -734,14 +745,288 @@ fn search(index: &Arc<Mutex<Vec<Entry>>>, q: &str) -> Vec<Entry> {
     let idx = index.lock().unwrap();
     let mut scored: Vec<(i32, &Entry)> = idx.iter().filter_map(|e| score(e, q).map(|s| (s, e))).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
-    scored.into_iter().take(MAX_ROWS).map(|(_, e)| e.clone()).collect()
+    let mut all: Vec<(i32, Entry)> = scored.into_iter().take(MAX_ROWS).map(|(s, e)| (s, e.clone())).collect();
+
+    // folders by name: only real name matches (no fuzzy), ranked a bit below apps
+    let mut folders: Vec<(i32, &FolderEntry)> = vec![];
+    let fl = FOLDERS.lock().unwrap();
+    for f in fl.iter() {
+        if let Some(s) = score_str(&f.lower, q) {
+            if s >= 500 {
+                folders.push((s - 150, f));
+            }
+        }
+    }
+    folders.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.path.len().cmp(&b.1.path.len())));
+    for (s, f) in folders.into_iter().take(MAX_ROWS) {
+        let name = f.path.rsplit('\\').next().unwrap_or(&f.path).to_string();
+        all.push((s, Entry { lower: f.lower.clone(), name, target: f.path.clone(), uwp: false, uri: false, icon: String::new() }));
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
+    all.into_iter().take(MAX_ROWS).map(|(_, e)| e).collect()
+}
+
+// ---------- folders and explicit paths ----------
+struct FolderEntry {
+    lower: String, // lower-case folder name
+    path: String,  // full path
+}
+
+static FOLDERS: Mutex<Vec<FolderEntry>> = Mutex::new(Vec::new());
+const MAX_FOLDERS: usize = 120_000;
+const FOLDER_DEPTH: u32 = 5;
+
+fn skip_indexed_folder(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with('.')
+        || n.starts_with('$')
+        || n.starts_with("program files")
+        || ["windows", "programdata", "node_modules", "target", "__pycache__", "site-packages", "cache", "temp", "tmp", "shadercache"]
+            .contains(&n.as_str())
+}
+
+// every normal folder on fixed drives, a few levels deep (hidden / system / linked folders are skipped)
+fn scan_folders() -> Vec<FolderEntry> {
+    use std::os::windows::fs::MetadataExt;
+    let mut out: Vec<FolderEntry> = vec![];
+    let mut stack: Vec<(PathBuf, u32)> = vec![];
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + i as u8) as char);
+        let w = wide(&root);
+        if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 3 {
+            stack.push((PathBuf::from(root), 1));
+        }
+    }
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            // directory, not hidden (0x2) / system (0x4) / reparse point (0x400)
+            if !md.is_dir() || md.file_attributes() & 0x406 != 0 {
+                continue;
+            }
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if skip_indexed_folder(&fname) {
+                continue;
+            }
+            let p = e.path();
+            out.push(FolderEntry { lower: fname.to_lowercase(), path: p.to_string_lossy().into_owned() });
+            if out.len() >= MAX_FOLDERS {
+                return out;
+            }
+            if depth < FOLDER_DEPTH {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+// `%VAR%` and leading `~` expansion
+fn expand_path(s: &str) -> String {
+    let mut s = s.to_string();
+    if s == "~" || s.starts_with("~\\") || s.starts_with("~/") {
+        if let Ok(h) = std::env::var("USERPROFILE") {
+            s = format!("{h}{}", &s[1..]);
+        }
+    }
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        match tail.find('%').and_then(|j| std::env::var(&tail[..j]).ok().map(|v| (j, v))) {
+            Some((j, v)) => {
+                out.push_str(&v);
+                rest = &tail[j + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_path_query(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || raw.starts_with("\\\\") || raw.starts_with('%') || raw.starts_with('~')
+}
+
+// explicit path typed in the bar: list what's inside the folder, filtered by the last part typed
+fn path_search(raw: &str) -> Vec<Entry> {
+    use std::os::windows::fs::MetadataExt;
+    let mut p = expand_path(raw).replace('/', "\\");
+    if p.len() == 2 && p.ends_with(':') {
+        p.push('\\');
+    }
+    let (dir, prefix) = match p.rfind('\\') {
+        Some(i) => (p[..=i].to_string(), p[i + 1..].to_string()),
+        None => return vec![],
+    };
+    let mut rows: Vec<Entry> = vec![];
+    let mk = |name: &str, target: String| Entry {
+        lower: name.to_lowercase(),
+        name: name.to_string(),
+        target,
+        uwp: false,
+        uri: false,
+        icon: String::new(),
+    };
+    // typed folder + trailing backslash: first row opens that folder itself
+    if prefix.is_empty() && Path::new(&dir).is_dir() {
+        let trimmed = if dir.len() > 3 { dir.trim_end_matches('\\').to_string() } else { dir.clone() };
+        let name = trimmed.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(&trimmed).to_string();
+        rows.push(mk(&name, trimmed));
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else { return rows };
+    let pl = prefix.to_lowercase();
+    let mut found: Vec<(u8, bool, String, String)> = vec![]; // (tier, !is_dir, lower, name)
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        let Ok(md) = e.metadata() else { continue };
+        if pl.is_empty() && md.file_attributes() & 0x6 != 0 {
+            continue; // hidden / system, unless explicitly typed
+        }
+        let tier = if lower.starts_with(&pl) {
+            0
+        } else if lower.contains(&pl) {
+            1
+        } else {
+            continue;
+        };
+        found.push((tier, !md.is_dir(), lower, name));
+    }
+    found.sort();
+    for (_, _, _, name) in found.into_iter().take(MAX_ROWS.saturating_sub(rows.len())) {
+        rows.push(mk(&name, format!("{dir}{name}")));
+    }
+    rows
+}
+
+// target of a .lnk shortcut (None when it can't be read)
+fn resolve_lnk(path: &str) -> Option<String> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let w = wide(path);
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 520];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+// ---------- web search ----------
+const WEB_SEARCH_URL: &str = "https://www.google.com/search?q=";
+
+fn is_web(e: &Entry) -> bool {
+    e.uri && e.target.starts_with(WEB_SEARCH_URL)
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// exe of the default browser (for the icon); empty when it can't be found
+fn default_browser_exe() -> String {
+    static BROWSER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BROWSER
+        .get_or_init(|| unsafe {
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let r = AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                ASSOCSTR_EXECUTABLE,
+                w!("https"),
+                PCWSTR::null(),
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            );
+            if r.is_ok() {
+                let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..n])
+            } else {
+                String::new()
+            }
+        })
+        .clone()
+}
+
+fn web_entry(query: &str) -> Entry {
+    let name = format!("Search the web for \"{query}\"");
+    Entry {
+        lower: name.to_lowercase(),
+        name,
+        target: format!("{WEB_SEARCH_URL}{}", url_encode(query)),
+        uwp: false,
+        uri: true,
+        icon: default_browser_exe(),
+    }
+}
+
+// path shown (and copied) for a result
+fn display_path(e: &Entry) -> String {
+    if is_web(e) {
+        "Opens in your default browser".into()
+    } else if e.uwp {
+        "Microsoft Store app".into()
+    } else if e.uri {
+        if e.icon.is_empty() { e.target.clone() } else { e.icon.clone() }
+    } else if e.target.to_lowercase().ends_with(".lnk") {
+        resolve_lnk(&e.target).unwrap_or_else(|| e.target.clone())
+    } else {
+        e.target.clone()
+    }
+}
+
+unsafe fn set_clipboard(text: &str) {
+    unsafe {
+        let w = wide(text);
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+            let p = GlobalLock(h) as *mut u16;
+            if p.is_null() {
+                let _ = GlobalFree(Some(h));
+            } else {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                let _ = GlobalUnlock(h);
+                if SetClipboardData(13, Some(HANDLE(h.0))).is_err() {
+                    let _ = GlobalFree(Some(h));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
 }
 
 // ---------- icons ----------
 unsafe fn icon_for(e: &Entry) -> HICON {
     unsafe {
         let default = || LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-        if let Some(i) = ui(|u| u.icon_cache.get(&e.target).copied()) {
+        // web-search rows change with every keystroke: share one cached icon (the browser's)
+        let key = if is_web(e) { e.icon.clone() } else { e.target.clone() };
+        if let Some(i) = ui(|u| u.icon_cache.get(&key).copied()) {
             return i;
         }
         let mut sfi = SHFILEINFOW::default();
@@ -768,7 +1053,7 @@ unsafe fn icon_for(e: &Entry) -> HICON {
             }
         }
         let icon = if sfi.hIcon.is_invalid() { default() } else { sfi.hIcon };
-        ui(|u| u.icon_cache.insert(e.target.clone(), icon));
+        ui(|u| u.icon_cache.insert(key, icon));
         icon
     }
 }
@@ -810,8 +1095,10 @@ unsafe fn layout_tiles() {
 unsafe fn apply_results(results: Vec<Entry>, suggest: bool) {
     unsafe {
         let icons: Vec<HICON> = results.iter().map(|e| icon_for(e)).collect();
+        let paths: Vec<String> = if suggest { vec![] } else { results.iter().map(display_path).collect() };
         let (search, scale) = ui(|u| {
             u.results = results;
+            u.paths = paths;
             u.icons = icons;
             u.selected = 0;
             u.suggest = suggest;
@@ -836,12 +1123,16 @@ unsafe fn apply_results(results: Vec<Entry>, suggest: bool) {
 unsafe fn on_text_changed() {
     unsafe {
         let (edit, index) = ui(|u| (u.edit, u.index.clone()));
-        let q = get_edit_text(edit).trim().to_lowercase();
+        let raw = get_edit_text(edit);
+        let raw = raw.trim();
+        let q = raw.to_lowercase();
         if q.is_empty() {
             let usage = ui(|u| u.usage.clone());
             apply_results(frequent(&index, &usage), true);
         } else {
-            apply_results(search(&index, &q), false);
+            let mut res = if is_path_query(raw) { path_search(raw) } else { search(&index, &q) };
+            res.push(web_entry(raw)); // web search is always the last option
+            apply_results(res, false);
         }
     }
 }
@@ -893,13 +1184,65 @@ unsafe fn toggle_search() {
     }
 }
 
+// ---------- "copied" popup ----------
+const TOAST_TEXT: &str = "Path copied to clipboard";
+const TOAST_TIMER: usize = 1;
+
+// small popup where the search bar was; disappears by itself
+unsafe fn show_toast() {
+    unsafe {
+        let (search, toast, scale) = ui(|u| (u.search, u.toast, u.scale));
+        let mut r = RECT::default();
+        let _ = GetWindowRect(search, &mut r); // still valid after the bar is hidden
+        let (w, h) = (sc(280, scale), sc(52, scale));
+        let x = r.left + ((r.right - r.left) - w) / 2;
+        let _ = SetWindowPos(toast, Some(HWND_TOPMOST), x, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(Some(toast), None, false);
+        SetTimer(Some(toast), TOAST_TIMER, 1600, None);
+    }
+}
+
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let bg = CreateSolidBrush(rgb(32, 32, 38));
+                FillRect(hdc, &rc, bg);
+                let _ = DeleteObject(bg.into());
+                let font = ui(|u| u.font_row);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, rgb(240, 240, 245));
+                let of = SelectObject(hdc, font.into());
+                let mut txt: Vec<u16> = TOAST_TEXT.encode_utf16().collect();
+                DrawTextW(hdc, &mut txt, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                SelectObject(hdc, of);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_TIMER => {
+                let _ = KillTimer(Some(hwnd), TOAST_TIMER);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
 unsafe fn launch(i: usize) {
     unsafe {
         let Some(e) = ui(|u| u.results.get(i).cloned()) else { return };
-        ui(|u| {
-            *u.usage.entry(e.target.clone()).or_insert(0) += 1;
-            save_usage(&u.usage);
-        });
+        if !is_web(&e) {
+            ui(|u| {
+                *u.usage.entry(e.target.clone()).or_insert(0) += 1;
+                save_usage(&u.usage);
+            });
+        }
         hide_search();
         if e.uri {
             let p = wide(&e.target);
@@ -946,8 +1289,8 @@ unsafe fn paint_search(hwnd: HWND, hdc: HDC) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old = SelectObject(mem, bmp.into());
 
-        let (results, icons, selected, scale, font_row) =
-            ui(|u| (u.results.clone(), u.icons.clone(), u.selected, u.scale, u.font_row));
+        let (results, paths, icons, selected, scale, font_row, font_small) =
+            ui(|u| (u.results.clone(), u.paths.clone(), u.icons.clone(), u.selected, u.scale, u.font_row, u.font_small));
 
         let bg = CreateSolidBrush(rgb(32, 32, 38));
         FillRect(mem, &rc, bg);
@@ -990,14 +1333,21 @@ unsafe fn paint_search(hwnd: HWND, hdc: HDC) {
                 let isz = sc(ICON_SZ, scale);
                 let iy = top + (bottom - top - isz) / 2;
                 let _ = DrawIconEx(mem, sc(PAD + 2, scale), iy, icons[i], isz, isz, 0, None, DI_NORMAL);
-                let mut tr = RECT {
-                    left: sc(PAD + 2 + ICON_SZ + 14, scale),
-                    top,
-                    right: w - sc(PAD, scale),
-                    bottom,
-                };
+                let left = sc(PAD + 2 + ICON_SZ + 14, scale);
+                let right = w - sc(PAD, scale);
+                // name (white) on top, path (light gray) underneath
+                let mut tr = RECT { left, top: top + sc(4, scale), right, bottom: top + sc(27, scale) };
                 let mut txt: Vec<u16> = e.name.encode_utf16().collect();
                 DrawTextW(mem, &mut txt, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if let Some(path) = paths.get(i).filter(|p| !p.is_empty()) {
+                    let mut pr = RECT { left, top: top + sc(27, scale), right, bottom: top + sc(44, scale) };
+                    let mut ptxt: Vec<u16> = path.encode_utf16().collect();
+                    SetTextColor(mem, rgb(165, 165, 180));
+                    let fo = SelectObject(mem, font_small.into());
+                    DrawTextW(mem, &mut ptxt, &mut pr, DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+                    SelectObject(mem, fo);
+                    SetTextColor(mem, rgb(240, 240, 245));
+                }
             }
             SelectObject(mem, of);
             SelectObject(mem, op);
@@ -1182,7 +1532,35 @@ unsafe extern "system" fn edit_subclass(
                     return LRESULT(0);
                 } else if vk == VK_RETURN.0 {
                     let sel = ui(|u| u.selected);
-                    launch(sel);
+                    if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                        // Shift+Enter: copy the selected item's path
+                        let text = ui(|u| match (u.results.get(sel), u.paths.get(sel)) {
+                            (Some(e), _) if e.uwp => Some(format!("shell:AppsFolder\\{}", e.target)),
+                            (Some(e), _) if is_web(e) => Some(e.target.clone()),
+                            (_, Some(p)) => Some(p.clone()),
+                            _ => None,
+                        });
+                        if let Some(t) = text {
+                            set_clipboard(&t);
+                            hide_search();
+                            show_toast();
+                        }
+                    } else {
+                        launch(sel);
+                    }
+                    return LRESULT(0);
+                } else if vk == VK_TAB.0 {
+                    // Tab while typing a path: complete it with the selected item
+                    let raw = get_edit_text(hwnd);
+                    if is_path_query(raw.trim()) {
+                        if let Some(t) = ui(|u| u.results.get(u.selected).filter(|e| !is_web(e)).map(|e| e.target.clone())) {
+                            let full = if Path::new(&t).is_dir() && !t.ends_with('\\') { format!("{t}\\") } else { t };
+                            let w = wide(&full);
+                            let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+                            let n = full.encode_utf16().count();
+                            let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+                        }
+                    }
                     return LRESULT(0);
                 } else if vk == VK_ESCAPE.0 {
                     hide_search();
@@ -1562,6 +1940,7 @@ fn main() {
                 cursor_chk: HWND::default(),
                 follow_cursor,
                 tiles: HWND::default(),
+                toast: HWND::default(),
                 suggest: true,
                 font_small: make_font(sc(14, scale), 400),
                 status: HWND::default(),
@@ -1572,6 +1951,7 @@ fn main() {
                 scale,
                 index: index.clone(),
                 results: vec![],
+                paths: vec![],
                 icons: vec![],
                 icon_cache: HashMap::new(),
                 usage: load_usage(),
@@ -1600,6 +1980,7 @@ fn main() {
         reg(w!("BlinkBarMain"), Some(main_proc), HBRUSH::default());
         reg(w!("BlinkBarSearch"), Some(search_proc), HBRUSH::default());
         reg(w!("BlinkBarTiles"), Some(tiles_proc), HBRUSH::default());
+        reg(w!("BlinkBarToast"), Some(toast_proc), HBRUSH::default());
         reg(
             w!("BlinkBarSettings"),
             Some(settings_proc),
@@ -1676,10 +2057,27 @@ fn main() {
         )
         .unwrap();
         let _ = DwmSetWindowAttribute(tiles_wnd, DWMWINDOWATTRIBUTE(33), &round as *const i32 as *const c_void, 4);
+        let toast_wnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("BlinkBarToast"),
+            w!("BlinkBar Toast"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap();
+        let _ = DwmSetWindowAttribute(toast_wnd, DWMWINDOWATTRIBUTE(33), &round as *const i32 as *const c_void, 4);
         ui(|u| {
             u.search = search_wnd;
             u.edit = edit;
             u.tiles = tiles_wnd;
+            u.toast = toast_wnd;
         });
 
         // settings window
@@ -1734,5 +2132,41 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_queries() {
+        assert!(is_path_query(r"d:\games"));
+        assert!(is_path_query(r"%appdata%\x"));
+        assert!(!is_path_query("chrome"));
+        assert_eq!(expand_path(r"%nonexistent_var%\x"), r"%nonexistent_var%\x");
+        let r = path_search(r"d:\games\bomb");
+        println!("{:?}", r.iter().map(|e| e.target.clone()).collect::<Vec<_>>());
+        let r = path_search(r"d:\games\");
+        println!("{:?}", r.iter().map(|e| e.target.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn web_search() {
+        assert_eq!(url_encode("a b&c\u{5e9}"), "a+b%26c%D7%A9");
+        println!("browser exe: {:?}", default_browser_exe());
+        assert!(is_web(&web_entry("x")));
+    }
+
+    #[test]
+    fn folder_scan() {
+        let t = std::time::Instant::now();
+        let f = scan_folders();
+        println!("{} folders in {:?}", f.len(), t.elapsed());
+        *FOLDERS.lock().unwrap() = f;
+        let idx = Arc::new(Mutex::new(vec![]));
+        let t = std::time::Instant::now();
+        let r = search(&idx, "projects");
+        println!("search {:?}: {:?}", t.elapsed(), r.iter().map(|e| e.target.clone()).collect::<Vec<_>>());
     }
 }
