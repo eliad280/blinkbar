@@ -12,11 +12,14 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetDriveTypeW, GetLogicalDrives, ReadDirectoryChangesW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::core::{Interface, PWSTR};
+use windows::core::PWSTR;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -46,6 +49,23 @@ const ID_TRAY_EXIT: usize = 4;
 const ID_CAPTURE: usize = 101;
 const ID_STARTUP: usize = 102;
 const ID_CURSOR: usize = 105;
+const ID_EXCLUDE: usize = 106;
+const ID_BROWSE: usize = 107;
+const ID_DELETE: usize = 108;
+
+// list box messages
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_DELETESTRING: u32 = 0x0182;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETTEXT: u32 = 0x0189;
+const LB_GETTEXTLEN: u32 = 0x018A;
+const LB_GETCOUNT: u32 = 0x018B;
+const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
+const LB_FINDSTRINGEXACT: u32 = 0x01A2;
+const LBS_NOTIFY: u32 = 0x0001;
+const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 const ID_SAVE: usize = 103;
 const ID_CLOSE: usize = 104;
 
@@ -55,6 +75,7 @@ const BAR_H: i32 = 60;
 const ROW_H: i32 = 48;
 const ICON_SZ: i32 = 32;
 const MAX_ROWS: usize = 7;
+const SCAN_ZONE_W: i32 = 84; // right part of the bar, reserved for the "scanning" indicator
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -97,6 +118,9 @@ struct Ui {
     cap_btn: HWND,
     startup_chk: HWND,
     cursor_chk: HWND,
+    excl_list: HWND, // settings: folders excluded from scanning (list box, one path per row)
+    depth_edit: HWND, // settings: levels below each drive root to search
+    spin: u32,        // spinner animation step while scanning
     follow_cursor: bool,
     tiles: HWND,
     toast: HWND, // small "copied" popup
@@ -135,24 +159,67 @@ fn config_path() -> PathBuf {
     PathBuf::from(base).join("blinkbar").join("config.txt")
 }
 
+// ---------- excluded folders (never scanned) ----------
+// (as typed, normalised for comparison)
+static EXCLUDED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn norm_path(s: &str) -> String {
+    expand_path(s.trim()).replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn set_excluded(raw: Vec<String>) {
+    let list = raw
+        .into_iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let n = norm_path(&r);
+            (r, n)
+        })
+        .filter(|(_, n)| !n.is_empty())
+        .collect();
+    *EXCLUDED.lock().unwrap() = list;
+}
+
+fn excluded_raw() -> Vec<String> {
+    EXCLUDED.lock().unwrap().iter().map(|(r, _)| r.clone()).collect()
+}
+
+// true for an excluded folder and everything inside it
+fn is_excluded(p: &Path) -> bool {
+    let ex = EXCLUDED.lock().unwrap();
+    if ex.is_empty() {
+        return false;
+    }
+    let l = p.to_string_lossy().to_lowercase();
+    ex.iter().any(|(_, n)| l == *n || (l.starts_with(n.as_str()) && l.as_bytes().get(n.len()) == Some(&b'\\')))
+}
+
 fn load_config() -> (u32, u32, bool) {
     let mut mods = MOD_ALT;
     let mut vk = VK_SPACE.0 as u32;
     let mut follow = false;
+    let mut excluded = vec![];
     if let Ok(text) = std::fs::read_to_string(config_path()) {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "exclude" {
+                    excluded.push(v.trim().to_string());
+                    continue;
+                }
                 if let Ok(n) = v.trim().parse::<u32>() {
                     match k.trim() {
                         "mods" => mods = n,
                         "vk" => vk = n,
                         "follow_cursor" => follow = n != 0,
+                        "scan_depth" => SCAN_DEPTH.store(n.clamp(1, MAX_SCAN_DEPTH), std::sync::atomic::Ordering::Relaxed),
                         _ => {}
                     }
                 }
             }
         }
     }
+    set_excluded(excluded);
     (mods, vk, follow)
 }
 
@@ -161,7 +228,11 @@ fn save_config(mods: u32, vk: u32, follow: bool) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(p, format!("mods={mods}\nvk={vk}\nfollow_cursor={}\n", follow as u32));
+    let mut text = format!("mods={mods}\nvk={vk}\nfollow_cursor={}\nscan_depth={}\n", follow as u32, scan_depth());
+    for r in excluded_raw() {
+        text.push_str(&format!("exclude={r}\n"));
+    }
+    let _ = std::fs::write(p, text);
 }
 
 // ---------- usage history (apps launched from the search bar) ----------
@@ -304,7 +375,7 @@ fn migrate_legacy_data() {
 
 // ---------- app index ----------
 fn scan_dir(dir: &Path, out: &mut Vec<Entry>, depth: u32) {
-    if depth > 6 {
+    if depth > 6 || is_excluded(dir) {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -401,10 +472,9 @@ fn steam_root() -> Option<PathBuf> {
     d.exists().then_some(d)
 }
 
-// returns false when Steam isn't installed
-fn scan_steam(out: &mut Vec<Entry>) -> bool {
-    let Some(root) = steam_root() else { return false };
-    let mut libs = vec![root.clone()];
+// Steam install folder plus every extra library folder
+fn steam_libs(root: &Path) -> Vec<PathBuf> {
+    let mut libs = vec![root.to_path_buf()];
     if let Ok(t) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
         for line in t.lines() {
             if let Some(v) = vdf_value(line, "path") {
@@ -415,7 +485,16 @@ fn scan_steam(out: &mut Vec<Entry>) -> bool {
             }
         }
     }
-    for lib in libs {
+    libs
+}
+
+// returns false when Steam isn't installed
+fn scan_steam(out: &mut Vec<Entry>) -> bool {
+    let Some(root) = steam_root() else { return false };
+    for lib in steam_libs(&root) {
+        if is_excluded(&lib) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(lib.join("steamapps")) else { continue };
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
@@ -440,6 +519,9 @@ fn scan_steam(out: &mut Vec<Entry>) -> bool {
             }
             if let (Some(id), Some(name)) = (appid, name) {
                 if name.starts_with("Steamworks") || name.starts_with("Proton") || name.starts_with("Steam Linux Runtime") {
+                    continue;
+                }
+                if installdir.as_ref().is_some_and(|d| is_excluded(&lib.join("steamapps").join("common").join(d))) {
                     continue;
                 }
                 let icon = installdir
@@ -549,63 +631,6 @@ fn steam_url_id(path: &str) -> Option<String> {
     None
 }
 
-// folders that never hold standalone apps/games worth indexing
-fn skip_folder(name: &str) -> bool {
-    let n = name.to_lowercase();
-    n.starts_with('$')
-        || n.starts_with('.')
-        || n.starts_with("program files")
-        || [
-            "windows", "windows.old", "programdata", "users", "appdata", "system volume information", "recovery",
-            "msocache", "perflogs", "intel", "amd", "drivers", "temp", "tmp", "node_modules", "target", "steamapps",
-            "steam", "epic games", "windowsapps", "config.msi", "onedrivetemp",
-        ]
-        .contains(&n.as_str())
-}
-
-// standalone apps/games without a shortcut: a folder (up to 3 levels below a
-// fixed drive root) that directly contains a main .exe
-fn scan_exes(dir: &Path, out: &mut Vec<Entry>, depth: u32) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let Some(fname) = p.file_name().map(|s| s.to_string_lossy().into_owned()) else { continue };
-        if skip_folder(&fname) {
-            continue;
-        }
-        if let Some(exe) = main_exe(&p) {
-            let name = fname.trim().to_string();
-            out.push(Entry {
-                lower: name.to_lowercase(),
-                name,
-                target: exe,
-                uwp: false,
-                uri: false,
-                icon: String::new(),
-            });
-        } else if depth < 3 {
-            scan_exes(&p, out, depth + 1);
-        }
-    }
-}
-
-fn scan_fixed_drives(out: &mut Vec<Entry>) {
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26u32 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + i as u8) as char);
-        let w = wide(&root);
-        if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 3 {
-            scan_exes(Path::new(&root), out, 1);
-        }
-    }
-}
-
 fn merge_dedup(list: Vec<Entry>) -> Vec<Entry> {
     let mut seen = std::collections::HashSet::new();
     list.into_iter().filter(|e| seen.insert(e.lower.clone())).collect()
@@ -620,54 +645,296 @@ fn known_desktop() -> Option<PathBuf> {
     }
 }
 
+fn start_menu_dirs() -> Vec<PathBuf> {
+    ["ProgramData", "APPDATA"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .map(|d| Path::new(&d).join(r"Microsoft\Windows\Start Menu\Programs"))
+        .collect()
+}
+
+// the real Desktop (can be redirected, e.g. to another drive) plus the default locations
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut desktops: Vec<PathBuf> = vec![];
+    if let Some(d) = known_desktop() {
+        desktops.push(d);
+    }
+    for var in ["USERPROFILE", "OneDrive", "PUBLIC"] {
+        if let Ok(d) = std::env::var(var) {
+            desktops.push(Path::new(&d).join("Desktop"));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    desktops.retain(|d| seen.insert(d.to_string_lossy().to_lowercase()));
+    desktops
+}
+
 fn refresh_index(index: Arc<Mutex<Vec<Entry>>>) {
-    std::thread::spawn(move || {
-        let mut all = vec![];
-        if let Ok(pd) = std::env::var("ProgramData") {
-            scan_dir(&Path::new(&pd).join(r"Microsoft\Windows\Start Menu\Programs"), &mut all, 0);
+    std::thread::spawn(move || do_refresh(&index));
+}
+
+// ---------- "scanning" indicator state ----------
+static SCANS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+const WM_SCAN_CHANGED: u32 = WM_APP + 2;
+const SPIN_TIMER: usize = 2;
+
+fn is_scanning() -> bool {
+    SCANS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+// tell the UI thread to start / stop the spinner
+fn notify_scan_changed() {
+    let h = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_SCAN_CHANGED, WPARAM(0), LPARAM(0));
         }
-        if let Ok(ad) = std::env::var("APPDATA") {
-            scan_dir(&Path::new(&ad).join(r"Microsoft\Windows\Start Menu\Programs"), &mut all, 0);
+    }
+}
+
+// held while a scan runs: the search bar shows a spinner
+struct ScanGuard;
+
+impl ScanGuard {
+    fn new() -> Self {
+        SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        notify_scan_changed();
+        ScanGuard
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        SCANS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        notify_scan_changed();
+    }
+}
+
+// Store apps (found with PowerShell, slow): kept between incremental updates
+static UWP_CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+// apps from Start Menu, Desktop, Steam and Epic (quick; no PowerShell, no drive walk)
+fn build_apps() -> Vec<Entry> {
+    let mut all = vec![];
+    for d in start_menu_dirs() {
+        scan_dir(&d, &mut all, 0);
+    }
+    // Desktop shortcuts (Steam / Epic shortcuts are usually .url files), same depth as the Start Menu
+    for d in desktop_dirs() {
+        scan_dir(&d, &mut all, 0);
+    }
+    // installed games, even without a shortcut
+    let mut games = vec![];
+    let steam_found = scan_steam(&mut games);
+    scan_epic(&mut games);
+    if steam_found {
+        // drop leftover Steam shortcuts of games that are no longer installed
+        let installed: std::collections::HashSet<String> = games.iter().map(|g| g.target.clone()).collect();
+        all.retain(|e| match steam_url_id(&e.target) {
+            Some(id) => installed.contains(&format!("steam://rungameid/{id}")),
+            None => true,
+        });
+    }
+    all.extend(games);
+    all
+}
+
+// full scan: apps, Store apps, then every folder / exe on the drives
+fn do_refresh(index: &Arc<Mutex<Vec<Entry>>>) {
+    let _scan = ScanGuard::new();
+    let mut all = build_apps();
+    *index.lock().unwrap() = merge_dedup(all.clone());
+    let uwp = scan_uwp();
+    *UWP_CACHE.lock().unwrap() = uwp.clone();
+    all.extend(uwp);
+    *index.lock().unwrap() = merge_dedup(all);
+    *PATHS.lock().unwrap() = scan_paths();
+}
+
+// quick update after a shortcut / Steam / Epic change: Store apps are not queried again
+fn refresh_apps(index: &Arc<Mutex<Vec<Entry>>>) {
+    let mut all = build_apps();
+    all.extend(UWP_CACHE.lock().unwrap().clone());
+    *index.lock().unwrap() = merge_dedup(all);
+}
+
+// ---------- watching for installs / uninstalls ----------
+// Windows tells us when files appear or disappear, so the index follows installs
+// without polling. Events are debounced: one refresh after things settle down.
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i as u8) as char))
+        .filter(|r| {
+            let w = wide(r);
+            unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) == 3 }
+        })
+        .map(PathBuf::from)
+        .collect()
+}
+
+// what to react to inside a watched folder
+#[derive(Clone, Copy, PartialEq)]
+enum Watch {
+    Shortcuts, // .lnk / .url / Steam .acf / Epic .item
+    Exes,      // new or removed .exe outside system / noisy folders
+}
+
+fn relevant_change(root: &Path, rel: &str, kind: Watch) -> bool {
+    let lower = rel.to_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match kind {
+        Watch::Shortcuts => matches!(ext, "lnk" | "url" | "acf" | "item"),
+        Watch::Exes => {
+            // .exe files and (extension-less) folders, within the scanned depth
+            let last = lower.rsplit('\\').next().unwrap_or("");
+            if !(ext == "exe" || !last.contains('.')) || lower.split('\\').count() as u32 > scan_depth() {
+                return false;
+            }
+            let full = format!("{}\\{lower}", root.to_string_lossy().to_lowercase().trim_end_matches('\\'));
+            const NOISY: [&str; 12] = [
+                "\\windows\\", "\\program files", "\\programdata\\", "\\appdata\\", "\\$recycle.bin\\", "\\node_modules\\",
+                "\\.git\\", "\\target\\", "\\steamapps\\", "\\temp\\", "\\tmp\\", "\\cache",
+            ];
+            !NOISY.iter().any(|n| full.contains(n)) && !is_excluded(Path::new(&full))
         }
-        // Desktop shortcuts (Steam / Epic shortcuts are usually .url files)
-        // the real Desktop (can be redirected, e.g. to another drive) plus the default locations
-        let mut desktops: Vec<PathBuf> = vec![];
-        if let Some(d) = known_desktop() {
-            desktops.push(d);
-        }
-        for var in ["USERPROFILE", "OneDrive"] {
-            if let Ok(d) = std::env::var(var) {
-                desktops.push(Path::new(&d).join("Desktop"));
+    }
+}
+
+// what changed, as reported by a watcher
+enum Change {
+    Apps,         // a shortcut / Steam / Epic file: rebuild the (quick) app list
+    Path(PathBuf), // a folder or .exe under a drive: update just that path
+}
+
+// blocks until the folder changes; one thread per watched folder, idle in between
+fn watch_dir(root: PathBuf, subtree: bool, kind: Watch, tx: std::sync::mpsc::Sender<Change>) {
+    unsafe {
+        let w = wide(&root.to_string_lossy());
+        let Ok(h) = CreateFileW(
+            PCWSTR(w.as_ptr()),
+            1, // FILE_LIST_DIRECTORY
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) else {
+            return;
+        };
+        let mut buf = vec![0u32; 16 * 1024]; // 64 KB, DWORD aligned
+        loop {
+            let mut n = 0u32;
+            let r = ReadDirectoryChangesW(
+                h,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 4) as u32,
+                subtree,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+                Some(&mut n),
+                None,
+                None,
+            );
+            if r.is_err() {
+                return;
+            }
+            if n == 0 {
+                continue; // buffer overflow: too many changes to tell, ignore
+            }
+            let base = buf.as_ptr() as *const u8;
+            let mut off = 0usize;
+            let mut sent = 0;
+            loop {
+                let rec = base.add(off) as *const u32;
+                let next = *rec as usize;
+                let name_len = *rec.add(2) as usize / 2;
+                let name = std::slice::from_raw_parts(base.add(off + 12) as *const u16, name_len);
+                let rel = String::from_utf16_lossy(name);
+                if relevant_change(&root, &rel, kind) {
+                    if kind == Watch::Shortcuts {
+                        let _ = tx.send(Change::Apps);
+                        break;
+                    }
+                    let _ = tx.send(Change::Path(root.join(&rel)));
+                    sent += 1;
+                    if sent >= 500 {
+                        break; // a flood of changes: the debouncer falls back to a full scan
+                    }
+                }
+                if next == 0 {
+                    break;
+                }
+                off += next;
             }
         }
-        let mut seen = std::collections::HashSet::new();
-        for d in desktops {
-            if seen.insert(d.to_string_lossy().to_lowercase()) {
-                scan_dir(&d, &mut all, 4);
+    }
+}
+
+fn start_watchers(index: Arc<Mutex<Vec<Entry>>>) {
+    let (tx, rx) = std::sync::mpsc::channel::<Change>();
+    let mut roots: Vec<(PathBuf, bool, Watch)> = vec![];
+    for d in start_menu_dirs().into_iter().chain(desktop_dirs()) {
+        roots.push((d, true, Watch::Shortcuts));
+    }
+    if let Some(root) = steam_root() {
+        for lib in steam_libs(&root) {
+            roots.push((lib.join("steamapps"), false, Watch::Shortcuts));
+        }
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push((Path::new(&pd).join(r"Epic\EpicGamesLauncher\Data\Manifests"), false, Watch::Shortcuts));
+    }
+    for d in fixed_drive_roots() {
+        roots.push((d, true, Watch::Exes));
+    }
+    for (root, subtree, kind) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || watch_dir(root, subtree, kind, tx));
+    }
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        use std::time::Duration;
+        const FLOOD: usize = 300; // this many changed paths: just rescan everything
+        while let Ok(first) = rx.recv() {
+            let mut apps = false;
+            let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+            let mut add = |c: Change| match c {
+                Change::Apps => apps = true,
+                Change::Path(p) => {
+                    paths.insert(p);
+                }
+            };
+            add(first);
+            // wait until no new change arrived for 5 s (installers write many files)
+            while let Ok(c) = rx.recv_timeout(Duration::from_secs(5)) {
+                add(c);
+            }
+            if paths.len() > FLOOD {
+                do_refresh(&index);
+                std::thread::sleep(Duration::from_secs(30)); // after a full scan: at most one per ~35 s
+                continue;
+            }
+            let _scan = ScanGuard::new();
+            if apps {
+                refresh_apps(&index);
+            }
+            // a changed folder covers everything inside it: skip the nested paths
+            let mut sorted: Vec<PathBuf> = paths.into_iter().collect();
+            sorted.sort_by_key(|p| p.as_os_str().len());
+            let mut done: Vec<String> = vec![];
+            for p in sorted {
+                let ps = p.to_string_lossy().into_owned();
+                if done.iter().any(|d| is_under(&ps, d)) {
+                    continue;
+                }
+                update_path(&p);
+                done.push(ps);
             }
         }
-        if let Ok(d) = std::env::var("PUBLIC") {
-            scan_dir(&Path::new(&d).join("Desktop"), &mut all, 4);
-        }
-        // installed games, even without a shortcut
-        let mut games = vec![];
-        let steam_found = scan_steam(&mut games);
-        scan_epic(&mut games);
-        if steam_found {
-            // drop leftover Steam shortcuts of games that are no longer installed
-            let installed: std::collections::HashSet<String> = games.iter().map(|g| g.target.clone()).collect();
-            all.retain(|e| match steam_url_id(&e.target) {
-                Some(id) => installed.contains(&format!("steam://rungameid/{id}")),
-                None => true,
-            });
-        }
-        all.extend(games);
-        // standalone .exe apps/games found on fixed drives (lowest priority)
-        scan_fixed_drives(&mut all);
-        *index.lock().unwrap() = merge_dedup(all.clone());
-        all.extend(scan_uwp());
-        *index.lock().unwrap() = merge_dedup(all);
-        *FOLDERS.lock().unwrap() = scan_folders();
     });
 }
 
@@ -747,9 +1014,9 @@ fn search(index: &Arc<Mutex<Vec<Entry>>>, q: &str) -> Vec<Entry> {
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
     let mut all: Vec<(i32, Entry)> = scored.into_iter().take(MAX_ROWS).map(|(s, e)| (s, e.clone())).collect();
 
-    // folders by name: only real name matches (no fuzzy), ranked a bit below apps
-    let mut folders: Vec<(i32, &FolderEntry)> = vec![];
-    let fl = FOLDERS.lock().unwrap();
+    // folders and .exe files on the drives, by name: only real name matches (no fuzzy), ranked a bit below apps
+    let mut folders: Vec<(i32, &PathEntry)> = vec![];
+    let fl = PATHS.lock().unwrap();
     for f in fl.iter() {
         if let Some(s) = score_str(&f.lower, q) {
             if s >= 500 {
@@ -759,22 +1026,39 @@ fn search(index: &Arc<Mutex<Vec<Entry>>>, q: &str) -> Vec<Entry> {
     }
     folders.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.path.len().cmp(&b.1.path.len())));
     for (s, f) in folders.into_iter().take(MAX_ROWS) {
-        let name = f.path.rsplit('\\').next().unwrap_or(&f.path).to_string();
+        let last = f.path.rsplit('\\').next().unwrap_or(&f.path);
+        let name = match last.len().checked_sub(4) {
+            Some(n) if last.is_char_boundary(n) && last[n..].eq_ignore_ascii_case(".exe") => last[..n].to_string(),
+            _ => last.to_string(),
+        };
         all.push((s, Entry { lower: f.lower.clone(), name, target: f.path.clone(), uwp: false, uri: false, icon: String::new() }));
     }
     all.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
     all.into_iter().take(MAX_ROWS).map(|(_, e)| e).collect()
 }
 
-// ---------- folders and explicit paths ----------
-struct FolderEntry {
-    lower: String, // lower-case folder name
+// ---------- folders, .exe files and explicit paths ----------
+struct PathEntry {
+    lower: String, // lower-case folder name / exe name without ".exe"
     path: String,  // full path
 }
 
-static FOLDERS: Mutex<Vec<FolderEntry>> = Mutex::new(Vec::new());
-const MAX_FOLDERS: usize = 120_000;
-const FOLDER_DEPTH: u32 = 5;
+static PATHS: Mutex<Vec<PathEntry>> = Mutex::new(Vec::new());
+const MAX_PATHS: usize = 200_000;
+
+// how many levels below each drive root are searched (Settings)
+const DEFAULT_SCAN_DEPTH: u32 = 5;
+const MAX_SCAN_DEPTH: u32 = 10;
+static SCAN_DEPTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEFAULT_SCAN_DEPTH);
+
+fn scan_depth() -> u32 {
+    SCAN_DEPTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// exe names that are never what you want to launch
+fn skip_exe(lower_name: &str) -> bool {
+    ["crash", "unins", "redist", "setup", "helper", "launcher_"].iter().any(|b| lower_name.contains(b))
+}
 
 fn skip_indexed_folder(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -785,45 +1069,94 @@ fn skip_indexed_folder(name: &str) -> bool {
             .contains(&n.as_str())
 }
 
-// every normal folder on fixed drives, a few levels deep (hidden / system / linked folders are skipped)
-fn scan_folders() -> Vec<FolderEntry> {
+// folders and .exe files inside `root` (which sits at `root_level` below its drive root), down to `max_level`
+// (hidden / system / linked items are skipped)
+fn scan_tree(root: &Path, root_level: u32, max_level: u32, out: &mut Vec<PathEntry>) {
     use std::os::windows::fs::MetadataExt;
-    let mut out: Vec<FolderEntry> = vec![];
-    let mut stack: Vec<(PathBuf, u32)> = vec![];
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26u32 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + i as u8) as char);
-        let w = wide(&root);
-        if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 3 {
-            stack.push((PathBuf::from(root), 1));
-        }
-    }
-    while let Some((dir, depth)) = stack.pop() {
+    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), root_level)];
+    while let Some((dir, level)) = stack.pop() {
+        let level = level + 1; // level of the items inside `dir`
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let Ok(md) = e.metadata() else { continue };
-            // directory, not hidden (0x2) / system (0x4) / reparse point (0x400)
-            if !md.is_dir() || md.file_attributes() & 0x406 != 0 {
+            // not hidden (0x2) / system (0x4) / reparse point (0x400)
+            if md.file_attributes() & 0x406 != 0 {
                 continue;
             }
             let fname = e.file_name().to_string_lossy().into_owned();
-            if skip_indexed_folder(&fname) {
-                continue;
+            let lower = fname.to_lowercase();
+            if md.is_dir() {
+                if skip_indexed_folder(&fname) {
+                    continue;
+                }
+                let p = e.path();
+                if is_excluded(&p) {
+                    continue;
+                }
+                out.push(PathEntry { lower, path: p.to_string_lossy().into_owned() });
+                if level < max_level {
+                    stack.push((p, level));
+                }
+            } else if let Some(stem) = lower.strip_suffix(".exe") {
+                if skip_exe(stem) || is_excluded(&e.path()) {
+                    continue;
+                }
+                out.push(PathEntry { lower: stem.to_string(), path: e.path().to_string_lossy().into_owned() });
             }
-            let p = e.path();
-            out.push(FolderEntry { lower: fname.to_lowercase(), path: p.to_string_lossy().into_owned() });
-            if out.len() >= MAX_FOLDERS {
-                return out;
-            }
-            if depth < FOLDER_DEPTH {
-                stack.push((p, depth + 1));
+            if out.len() >= MAX_PATHS {
+                return;
             }
         }
     }
+}
+
+// every folder and .exe file up to `scan_depth()` levels below each fixed drive root
+// (a drive root's children are level 1)
+fn scan_paths() -> Vec<PathEntry> {
+    let max_level = scan_depth();
+    let mut out: Vec<PathEntry> = vec![];
+    for root in fixed_drive_roots() {
+        scan_tree(&root, 0, max_level, &mut out);
+    }
     out
+}
+
+fn is_under(path: &str, dir: &str) -> bool {
+    let (p, d) = (path.as_bytes(), dir.as_bytes());
+    p.len() > d.len() && p[..d.len()].eq_ignore_ascii_case(d) && p[d.len()] == b'\\'
+}
+
+// Incremental update: forget everything at / under `p`, then read just that path again
+// (a new folder is walked down to the scan depth; a deleted one simply disappears).
+fn update_path(p: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    let max_level = scan_depth();
+    let level = p.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count() as u32;
+    let mut fresh: Vec<PathEntry> = vec![];
+    if level >= 1 && level <= max_level && !is_excluded(p) {
+        if let Ok(md) = std::fs::symlink_metadata(p) {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let lower = name.to_lowercase();
+            if md.file_attributes() & 0x406 == 0 {
+                if md.is_dir() {
+                    if !skip_indexed_folder(&name) {
+                        fresh.push(PathEntry { lower, path: p.to_string_lossy().into_owned() });
+                        if level < max_level {
+                            scan_tree(p, level, max_level, &mut fresh);
+                        }
+                    }
+                } else if let Some(stem) = lower.strip_suffix(".exe") {
+                    if !skip_exe(stem) {
+                        fresh.push(PathEntry { lower: stem.to_string(), path: p.to_string_lossy().into_owned() });
+                    }
+                }
+            }
+        }
+    }
+    let ps = p.to_string_lossy().into_owned();
+    let mut list = PATHS.lock().unwrap();
+    list.retain(|e| !(e.path.eq_ignore_ascii_case(&ps) || is_under(&e.path, &ps)));
+    list.extend(fresh);
 }
 
 // `%VAR%` and leading `~` expansion
@@ -911,21 +1244,6 @@ fn path_search(raw: &str) -> Vec<Entry> {
     rows
 }
 
-// target of a .lnk shortcut (None when it can't be read)
-fn resolve_lnk(path: &str) -> Option<String> {
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file: IPersistFile = link.cast().ok()?;
-        let w = wide(path);
-        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
-        let mut buf = [0u16; 520];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..n]);
-        (!s.is_empty()).then_some(s)
-    }
-}
-
 // ---------- web search ----------
 const WEB_SEARCH_URL: &str = "https://www.google.com/search?q=";
 
@@ -990,9 +1308,8 @@ fn display_path(e: &Entry) -> String {
         "Microsoft Store app".into()
     } else if e.uri {
         if e.icon.is_empty() { e.target.clone() } else { e.icon.clone() }
-    } else if e.target.to_lowercase().ends_with(".lnk") {
-        resolve_lnk(&e.target).unwrap_or_else(|| e.target.clone())
     } else {
+        // what gets opened: for a shortcut, the shortcut file itself (not its target)
         e.target.clone()
     }
 }
@@ -1289,8 +1606,8 @@ unsafe fn paint_search(hwnd: HWND, hdc: HDC) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old = SelectObject(mem, bmp.into());
 
-        let (results, paths, icons, selected, scale, font_row, font_small) =
-            ui(|u| (u.results.clone(), u.paths.clone(), u.icons.clone(), u.selected, u.scale, u.font_row, u.font_small));
+        let (results, paths, icons, selected, scale, font_row, font_small, spin) =
+            ui(|u| (u.results.clone(), u.paths.clone(), u.icons.clone(), u.selected, u.scale, u.font_row, u.font_small, u.spin));
 
         let bg = CreateSolidBrush(rgb(32, 32, 38));
         FillRect(mem, &rc, bg);
@@ -1309,6 +1626,35 @@ unsafe fn paint_search(hwnd: HWND, hdc: HDC) {
         SelectObject(mem, old_brush);
         SelectObject(mem, old_pen);
         let _ = DeleteObject(pen.into());
+
+        // scanning indicator at the right end of the bar: a spinner with a small caption underneath
+        if is_scanning() {
+            let cx = w - sc(PAD, scale) - sc(SCAN_ZONE_W / 2, scale);
+            let cy = sc(21, scale);
+            let ring = sc(8, scale) as f32;
+            let dot = sc(2, scale).max(2);
+            let old_pen = SelectObject(mem, GetStockObject(NULL_PEN));
+            for i in 0..8u32 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2;
+                let (dx, dy) = ((angle.cos() * ring) as i32, (angle.sin() * ring) as i32);
+                // the dot at the current step is the brightest, the ones behind it fade out
+                let age = (spin + 8 - i) % 8;
+                let level = (210 - age * 18) as u8;
+                let brush = CreateSolidBrush(rgb(level, level, level.saturating_add(10)));
+                let old_brush = SelectObject(mem, brush.into());
+                let _ = Ellipse(mem, cx + dx - dot, cy + dy - dot, cx + dx + dot, cy + dy + dot);
+                SelectObject(mem, old_brush);
+                let _ = DeleteObject(brush.into());
+            }
+            SelectObject(mem, old_pen);
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, rgb(150, 150, 165));
+            let of = SelectObject(mem, font_small.into());
+            let mut cap: Vec<u16> = "Scanning...".encode_utf16().collect();
+            let mut cr = RECT { left: cx - sc(SCAN_ZONE_W / 2, scale), top: cy + sc(14, scale), right: cx + sc(SCAN_ZONE_W / 2, scale), bottom: cy + sc(34, scale) };
+            DrawTextW(mem, &mut cap, &mut cr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            SelectObject(mem, of);
+        }
 
         if !results.is_empty() && !ui(|u| u.suggest) {
             let sep =CreateSolidBrush(rgb(60, 60, 70));
@@ -1373,6 +1719,15 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_TIMER => {
+                if wp.0 == SPIN_TIMER {
+                    ui(|u| u.spin = u.spin.wrapping_add(1));
+                    if IsWindowVisible(hwnd).as_bool() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_ACTIVATE => {
                 if loword(wp.0) == 0 {
                     hide_search();
@@ -1625,6 +1980,12 @@ unsafe fn open_settings(msg: Option<&str>) {
         let _ = SendMessageW(chk, BM_SETCHECK, Some(WPARAM(if startup_enabled() { 1 } else { 0 })), None);
         let (cchk, follow) = ui(|u| (u.cursor_chk, u.follow_cursor));
         let _ = SendMessageW(cchk, BM_SETCHECK, Some(WPARAM(follow as usize)), None);
+        set_text(ui(|u| u.depth_edit), &scan_depth().to_string());
+        let list = ui(|u| u.excl_list);
+        let _ = SendMessageW(list, LB_RESETCONTENT, None, None);
+        for p in excluded_raw() {
+            list_add(list, &p);
+        }
         let mut r = RECT::default();
         let _ = GetWindowRect(win, &mut r);
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
@@ -1711,6 +2072,79 @@ unsafe fn apply_hotkey(mods: u32, vk: u32) -> bool {
     }
 }
 
+// ---- excluded folders list (settings) ----
+unsafe fn list_add(list: HWND, s: &str) {
+    unsafe {
+        let w = wide(s);
+        let _ = SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
+    }
+}
+
+unsafe fn list_items(list: HWND) -> Vec<String> {
+    unsafe {
+        let n = SendMessageW(list, LB_GETCOUNT, None, None).0.max(0) as usize;
+        (0..n)
+            .filter_map(|i| {
+                let len = SendMessageW(list, LB_GETTEXTLEN, Some(WPARAM(i)), None).0;
+                if len < 0 {
+                    return None;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                SendMessageW(list, LB_GETTEXT, Some(WPARAM(i)), Some(LPARAM(buf.as_mut_ptr() as isize)));
+                Some(String::from_utf16_lossy(&buf[..len as usize]))
+            })
+            .collect()
+    }
+}
+
+// Explorer-style folder picker
+unsafe fn pick_folder(owner: HWND) -> Option<String> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        dlg.SetTitle(w!("Choose a folder to exclude from scanning")).ok()?;
+        dlg.Show(Some(owner)).ok()?; // fails when cancelled
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    }
+}
+
+unsafe fn on_browse(owner: HWND) {
+    unsafe {
+        let (list, status) = ui(|u| (u.excl_list, u.status));
+        let Some(path) = pick_folder(owner) else { return };
+        let w = wide(&path);
+        let exists = SendMessageW(list, LB_FINDSTRINGEXACT, Some(WPARAM(usize::MAX)), Some(LPARAM(w.as_ptr() as isize))).0 >= 0;
+        if exists {
+            set_text(status, "That folder is already in the list.");
+        } else {
+            list_add(list, &path);
+            set_text(status, "Added. Press Save to apply.");
+        }
+    }
+}
+
+unsafe fn on_delete_excluded() {
+    unsafe {
+        let (list, status) = ui(|u| (u.excl_list, u.status));
+        let sel = SendMessageW(list, LB_GETCURSEL, None, None).0;
+        if sel < 0 {
+            set_text(status, "Click a folder in the list first.");
+            return;
+        }
+        let _ = SendMessageW(list, LB_DELETESTRING, Some(WPARAM(sel as usize)), None);
+        let n = SendMessageW(list, LB_GETCOUNT, None, None).0;
+        if n > 0 {
+            let _ = SendMessageW(list, LB_SETCURSEL, Some(WPARAM((sel as isize).min(n - 1) as usize)), None);
+        }
+        set_text(status, "Removed. Press Save to apply.");
+    }
+}
+
 unsafe fn on_save() {
     unsafe {
         let (status, cap, chk, pending, cur) = ui(|u| (u.status, u.cap_btn, u.startup_chk, u.pending, (u.mods, u.vk)));
@@ -1719,7 +2153,19 @@ unsafe fn on_save() {
         let cchk = ui(|u| u.cursor_chk);
         let follow = SendMessageW(cchk, BM_GETCHECK, None, None).0 == 1;
         ui(|u| u.follow_cursor = follow);
+        // scan depth and excluded folders: rescan when either changed
+        let depth_edit = ui(|u| u.depth_edit);
+        let old_depth = scan_depth();
+        let new_depth = get_edit_text(depth_edit).trim().parse::<u32>().unwrap_or(old_depth).clamp(1, MAX_SCAN_DEPTH);
+        SCAN_DEPTH.store(new_depth, std::sync::atomic::Ordering::Relaxed);
+        set_text(depth_edit, &new_depth.to_string());
+        let old_excluded = excluded_raw();
+        set_excluded(list_items(ui(|u| u.excl_list)));
+        let rescan = excluded_raw() != old_excluded || new_depth != old_depth;
         save_config(cur.0, cur.1, follow);
+        if rescan {
+            refresh_index(ui(|u| u.index.clone()));
+        }
         if let Some((m, v)) = pending {
             if (m, v) != cur {
                 if apply_hotkey(m, v) {
@@ -1744,6 +2190,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_COMMAND => {
                 match loword(wp.0) as usize {
                     ID_SAVE => on_save(),
+                    ID_BROWSE => on_browse(hwnd),
+                    ID_DELETE => on_delete_excluded(),
                     ID_CLOSE => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
@@ -1818,6 +2266,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         match msg {
             WM_HOTKEY => {
                 toggle_search();
+                LRESULT(0)
+            }
+            WM_SCAN_CHANGED => {
+                // a scan started or ended: run the spinner animation only while one is active
+                let search = ui(|u| u.search);
+                if is_scanning() {
+                    SetTimer(Some(search), SPIN_TIMER, 100, None);
+                } else {
+                    let _ = KillTimer(Some(search), SPIN_TIMER);
+                }
+                let _ = InvalidateRect(Some(search), None, false);
                 LRESULT(0)
             }
             WM_TRAY => {
@@ -1938,6 +2397,9 @@ fn main() {
                 cap_btn: HWND::default(),
                 startup_chk: HWND::default(),
                 cursor_chk: HWND::default(),
+                excl_list: HWND::default(),
+                depth_edit: HWND::default(),
+                spin: 0,
                 follow_cursor,
                 tiles: HWND::default(),
                 toast: HWND::default(),
@@ -2004,6 +2466,7 @@ fn main() {
         )
         .unwrap();
         ui(|u| u.main = main_wnd);
+        MAIN_HWND.store(main_wnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
 
         // search window
         let search_wnd = CreateWindowExW(
@@ -2032,7 +2495,7 @@ fn main() {
             ES_AUTOHSCROLL as u32,
             edit_x,
             (sc(BAR_H, scale) - edit_h) / 2,
-            sc(WIN_W, scale) - edit_x - sc(PAD, scale),
+            sc(WIN_W, scale) - edit_x - sc(PAD, scale) - sc(SCAN_ZONE_W, scale), // room for the scanning indicator
             edit_h,
             1,
             hinst,
@@ -2081,7 +2544,7 @@ fn main() {
         });
 
         // settings window
-        let (sw, sh) = (sc(440, scale), sc(268, scale));
+        let (sw, sh) = (sc(440, scale), sc(420, scale));
         let settings_title = wide(concat!("BlinkBar v", env!("CARGO_PKG_VERSION"), " - Settings"));
         let settings = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -2105,9 +2568,18 @@ fn main() {
         child(settings, w!("STATIC"), "Click the box above, then press the new key combination.", 0, m(20), m(84), m(380), m(20), 0, hinst, font_ui);
         let chk = child(settings, w!("BUTTON"), "Start with Windows", BS_AUTOCHECKBOX as u32 | st, m(20), m(112), m(380), m(24), ID_STARTUP, hinst, font_ui);
         let cchk = child(settings, w!("BUTTON"), "Open on the monitor where the mouse is", BS_AUTOCHECKBOX as u32 | st, m(20), m(140), m(390), m(24), ID_CURSOR, hinst, font_ui);
-        let status = child(settings, w!("STATIC"), "", 0, m(20), m(172), m(380), m(40), 0, hinst, font_ui);
-        child(settings, w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32 | st, m(220), m(218), m(88), m(30), ID_SAVE, hinst, font_ui);
-        child(settings, w!("BUTTON"), "Close", BS_PUSHBUTTON as u32 | st, m(316), m(218), m(88), m(30), ID_CLOSE, hinst, font_ui);
+        child(settings, w!("STATIC"), "Search depth (levels below each drive root, 1-10):", 0, m(20), m(176), m(330), m(20), 0, hinst, font_ui);
+        let depth = child(settings, w!("EDIT"), "", ES_NUMBER as u32 | ES_CENTER as u32 | WS_BORDER.0 | st, m(356), m(172), m(44), m(26), 0, hinst, font_ui);
+        let _ = SendMessageW(depth, 0x00C5, Some(WPARAM(2)), None); // EM_LIMITTEXT: at most 2 digits
+        child(settings, w!("STATIC"), "Folders to exclude from scanning:", 0, m(20), m(208), m(390), m(20), 0, hinst, font_ui);
+        let excl_style = LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_BORDER.0 | WS_VSCROLL.0 | WS_HSCROLL.0 | st;
+        let excl = child(settings, w!("LISTBOX"), "", excl_style, m(20), m(232), m(286), m(88), ID_EXCLUDE, hinst, font_ui);
+        let _ = SendMessageW(excl, LB_SETHORIZONTALEXTENT, Some(WPARAM(m(1500) as usize)), None);
+        child(settings, w!("BUTTON"), "Browse...", BS_PUSHBUTTON as u32 | st, m(314), m(232), m(86), m(30), ID_BROWSE, hinst, font_ui);
+        child(settings, w!("BUTTON"), "Delete", BS_PUSHBUTTON as u32 | st, m(314), m(270), m(86), m(30), ID_DELETE, hinst, font_ui);
+        let status = child(settings, w!("STATIC"), "", 0, m(20), m(328), m(380), m(40), 0, hinst, font_ui);
+        child(settings, w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32 | st, m(220), m(370), m(88), m(30), ID_SAVE, hinst, font_ui);
+        child(settings, w!("BUTTON"), "Close", BS_PUSHBUTTON as u32 | st, m(316), m(370), m(88), m(30), ID_CLOSE, hinst, font_ui);
         let _ = SetWindowSubclass(cap, Some(capture_subclass), 2, 0);
         // window frame adds to the size: resize so the client area fits
         let mut cr = RECT { left: 0, top: 0, right: sw, bottom: sh };
@@ -2118,6 +2590,8 @@ fn main() {
             u.cap_btn = cap;
             u.startup_chk = chk;
             u.cursor_chk = cchk;
+            u.excl_list = excl;
+            u.depth_edit = depth;
             u.status = status;
         });
 
@@ -2126,7 +2600,8 @@ fn main() {
         if startup_enabled() {
             set_startup(true);
         }
-        refresh_index(index);
+        refresh_index(index.clone());
+        start_watchers(index);
 
         if RegisterHotKey(Some(main_wnd), HOTKEY_ID, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT), vk).is_err() {
             open_settings(Some("The shortcut is taken by another app. Choose a different one and press Save."));
@@ -2157,6 +2632,65 @@ mod tests {
     }
 
     #[test]
+    fn exclusions() {
+        set_excluded(vec![r" Z:\Excl\Games\ ".into(), "".into(), r"%USERPROFILE%\zz_excl".into()]);
+        assert_eq!(excluded_raw().len(), 2);
+        assert!(is_excluded(Path::new(r"z:\excl\games")));
+        assert!(is_excluded(Path::new(r"Z:\EXCL\Games\Foo\bar.exe")));
+        assert!(!is_excluded(Path::new(r"z:\excl\gamesX")));
+        assert!(!is_excluded(Path::new(r"z:\excl")));
+        let up = std::env::var("USERPROFILE").unwrap();
+        assert!(is_excluded(&Path::new(&up).join("zz_excl").join("a")));
+        set_excluded(vec![]);
+        assert!(!is_excluded(Path::new(r"z:\excl\games")));
+    }
+
+    #[test]
+    fn watcher_sees_new_shortcut() {
+        let dir = std::env::temp_dir().join(format!("blinkbar_watch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || watch_dir(d, true, Watch::Shortcuts, tx));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::write(dir.join("notes.txt"), "x").unwrap(); // irrelevant file
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(800)).is_err());
+        std::fs::write(dir.join("New App.lnk"), "x").unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok(), "no event for new .lnk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // tests that replace the global PATHS list must not overlap
+    static PATHS_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn incremental_path_update() {
+        let _g = PATHS_LOCK.lock().unwrap();
+        let root = PathBuf::from(format!(r"D:\blinkbar_inc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        PATHS.lock().unwrap().clear();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("My Tool.exe"), "x").unwrap();
+        std::fs::write(root.join("sub").join("unins000.exe"), "x").unwrap(); // filtered out
+        update_path(&root);
+        let paths = |l: &Vec<PathEntry>| l.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        {
+            let l = PATHS.lock().unwrap();
+            let p = paths(&l);
+            assert!(p.iter().any(|x| x.ends_with(r"\sub")), "{p:?}");
+            assert!(p.iter().any(|x| x.ends_with("My Tool.exe")), "{p:?}");
+            assert!(!p.iter().any(|x| x.contains("unins000")), "{p:?}");
+        }
+        // other entries stay untouched while one path is updated
+        PATHS.lock().unwrap().push(PathEntry { lower: "keep".into(), path: r"D:\keep_me".into() });
+        std::fs::remove_dir_all(&root).unwrap();
+        update_path(&root);
+        let l = PATHS.lock().unwrap();
+        let p = paths(&l);
+        assert_eq!(p, vec![r"D:\keep_me".to_string()]);
+    }
+
+    #[test]
     fn web_search() {
         assert_eq!(url_encode("a b&c\u{5e9}"), "a+b%26c%D7%A9");
         println!("browser exe: {:?}", default_browser_exe());
@@ -2165,13 +2699,19 @@ mod tests {
 
     #[test]
     fn folder_scan() {
+        let _g = PATHS_LOCK.lock().unwrap();
         let t = std::time::Instant::now();
-        let f = scan_folders();
+        let apps = build_apps();
+        println!("{} apps (no Store apps) in {:?}", apps.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let f = scan_paths();
         println!("{} folders in {:?}", f.len(), t.elapsed());
-        *FOLDERS.lock().unwrap() = f;
+        *PATHS.lock().unwrap() = f;
         let idx = Arc::new(Mutex::new(vec![]));
         let t = std::time::Instant::now();
-        let r = search(&idx, "projects");
-        println!("search {:?}: {:?}", t.elapsed(), r.iter().map(|e| e.target.clone()).collect::<Vec<_>>());
+        for q in ["projects", "sniper dan"] {
+            let r = search(&idx, q);
+            println!("search {q:?} {:?}: {:?}", t.elapsed(), r.iter().map(|e| (e.name.clone(), e.target.clone())).collect::<Vec<_>>());
+        }
     }
 }
